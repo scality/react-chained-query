@@ -20,7 +20,7 @@ npm install @scality/react-chained-query @tanstack/react-query
 
 Version 3 requires TanStack Query v5 (`@tanstack/react-query`). Applications still on react-query 3 stay on version 2.
 
-Moving to version 3 brings TanStack Query v5's own changes to `useChainedQuery`: it returns v5 results (`status: 'pending'` instead of `'idle'` / `'loading'`), it no longer accepts the query callbacks `onSuccess`, `onError` and `onSettled`, and `enabled` takes a boolean only. Applications on the 1.x `useChainedMutations` API (`computeVariablesForNext`) move to the `variables` API described below.
+Moving to version 3 brings TanStack Query v5's own changes to `useChainedQuery`: it returns v5 results (`status: 'pending'` instead of `'idle'` / `'loading'`), it no longer accepts the query callbacks `onSuccess`, `onError` and `onSettled`, and `enabled` takes a boolean only. Version 3 also changes how the queue behaves: a query with `enabled: false` no longer runs when its turn comes and does not hold up the queue; a query already in the cache at mount takes a turn, refetches then if its data is stale or failed, and afterwards refetches on invalidation like any other query; and a query cancelled while it runs lets the next one start. Applications on the 1.x `useChainedMutations` API (`computeVariablesForNext`) move to the `variables` API described below.
 
 ## Quickstart
 

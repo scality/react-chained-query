@@ -1,12 +1,14 @@
 import {
+  act,
   render,
   screen,
   waitFor,
   waitForElementToBeRemoved,
 } from '@testing-library/react';
 import { renderHook } from '@testing-library/react';
-import React, { useEffect, useState } from 'react';
-import { useChainedQuery } from '../useChainedQuery';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import React, { PropsWithChildren, useEffect, useState } from 'react';
+import { ChainedQueryProvider, useChainedQuery } from '../useChainedQuery';
 import { client, wrapper } from './testUtils';
 
 const resolveAfter = (ms: number) => () =>
@@ -230,7 +232,7 @@ describe('useChainedQuery', () => {
         useChainedQuery({
           queryKey: ['enabled-type', 1],
           queryFn: () => Promise.resolve('data'),
-          // @ts-expect-error a function would leave a disabled query at the head of the queue
+          // @ts-expect-error enabled only accepts a boolean
           enabled: () => false,
         }),
       { wrapper },
@@ -265,5 +267,195 @@ describe('useChainedQuery', () => {
     );
 
     expect(result.current.queryResult.status).toBe('success');
+  });
+  it('should not run a disabled query', async () => {
+    const fn1 = jest.fn(() => Promise.resolve('first'));
+    const fn2 = jest.fn(() => Promise.resolve('second'));
+    renderHook(
+      () => {
+        useChainedQuery({
+          queryKey: ['disabled', 1],
+          queryFn: fn1,
+          enabled: false,
+        });
+        useChainedQuery({ queryKey: ['disabled', 2], queryFn: fn2 });
+      },
+      { wrapper },
+    );
+
+    await waitFor(() => expect(fn2).toHaveBeenCalledTimes(1));
+    expect(fn1).not.toHaveBeenCalled();
+  });
+
+  it('should run a query once it becomes enabled', async () => {
+    const fn1 = jest.fn(() => Promise.resolve('first'));
+    const { result, rerender } = renderHook(
+      ({ enabled }) =>
+        useChainedQuery({ queryKey: ['enabling', 1], queryFn: fn1, enabled }),
+      { wrapper, initialProps: { enabled: false } },
+    );
+
+    rerender({ enabled: true });
+
+    await waitFor(() => expect(result.current.status).toBe('success'));
+    expect(fn1).toHaveBeenCalledTimes(1);
+  });
+
+  it('should refetch a query cached at mount when it is invalidated', async () => {
+    client.setQueryData(['cached', 1], 'old');
+    const fn1 = jest.fn(() => Promise.resolve('new'));
+    const { result } = renderHook(
+      () =>
+        useChainedQuery({
+          queryKey: ['cached', 1],
+          queryFn: fn1,
+          staleTime: Infinity,
+        }),
+      { wrapper },
+    );
+    expect(result.current.data).toBe('old');
+
+    await client.invalidateQueries({ queryKey: ['cached', 1] });
+
+    await waitFor(() => expect(result.current.data).toBe('new'));
+    expect(fn1).toHaveBeenCalledTimes(1);
+  });
+
+  it('should move on to the next query when the first one is cancelled', async () => {
+    const fn1 = jest.fn().mockImplementation(resolveAfter(500));
+    const fn2 = jest.fn(() => Promise.resolve('second'));
+    renderHook(
+      () => {
+        useChainedQuery({ queryKey: ['cancelled', 1], queryFn: fn1 });
+        useChainedQuery({ queryKey: ['cancelled', 2], queryFn: fn2 });
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(fn1).toHaveBeenCalledTimes(1));
+
+    await client.cancelQueries({ queryKey: ['cancelled', 1] });
+
+    await waitFor(() => expect(fn2).toHaveBeenCalledTimes(1));
+  });
+  it('should share the running fetch with a same-key query that mounts during it', async () => {
+    const fn1 = jest.fn().mockImplementation(resolveAfter(300));
+    const Cell = () => {
+      const { status } = useChainedQuery({
+        queryKey: ['row', 1],
+        queryFn: fn1,
+      });
+      return <span>{status}</span>;
+    };
+    const Row = () => {
+      const [more, setMore] = useState(false);
+      useEffect(() => {
+        const timeout = setTimeout(() => setMore(true), 50);
+        return () => clearTimeout(timeout);
+      }, []);
+      return (
+        <>
+          <Cell />
+          {more && <Cell />}
+        </>
+      );
+    };
+    render(<Row />, { wrapper });
+
+    await waitFor(() => expect(screen.getAllByText('success')).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(fn1).toHaveBeenCalledTimes(1);
+  });
+
+  it('should move on to the next query when the first one is removed from the cache', async () => {
+    const fn1 = jest.fn().mockImplementation(resolveAfter(300));
+    const fn2 = jest.fn(() => Promise.resolve('second'));
+    renderHook(
+      () => {
+        useChainedQuery({ queryKey: ['removed', 1], queryFn: fn1 });
+        useChainedQuery({ queryKey: ['removed', 2], queryFn: fn2 });
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(fn1).toHaveBeenCalledTimes(1));
+
+    act(() => client.removeQueries({ queryKey: ['removed', 1] }));
+
+    await waitFor(() => expect(fn2).toHaveBeenCalledTimes(1));
+  });
+
+  it('should run queries one after the other with a client-wide key hash function', async () => {
+    const hashingClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          queryKeyHashFn: (key) => `custom:${JSON.stringify(key)}`,
+        },
+      },
+    });
+    const hashingWrapper = ({ children }: PropsWithChildren<{}>) => (
+      <QueryClientProvider client={hashingClient}>
+        <ChainedQueryProvider>{children}</ChainedQueryProvider>
+      </QueryClientProvider>
+    );
+    const fn1 = jest.fn().mockImplementation(resolveAfter(300));
+    const fn2 = jest.fn(() => Promise.resolve('second'));
+    renderHook(
+      () => {
+        useChainedQuery({ queryKey: ['client-hash', 1], queryFn: fn1 });
+        useChainedQuery({ queryKey: ['client-hash', 2], queryFn: fn2 });
+      },
+      { wrapper: hashingWrapper },
+    );
+    await waitFor(() => expect(fn1).toHaveBeenCalledTimes(1));
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fn2).not.toHaveBeenCalled();
+    await waitFor(() => expect(fn2).toHaveBeenCalledTimes(1));
+  });
+
+  it('should retry a query cached as an error when its turn comes', async () => {
+    const fn1 = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockResolvedValue('data');
+    await client.prefetchQuery({ queryKey: ['cached-error', 1], queryFn: fn1 });
+    const { result } = renderHook(
+      () => useChainedQuery({ queryKey: ['cached-error', 1], queryFn: fn1 }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.data).toBe('data'));
+    expect(fn1).toHaveBeenCalledTimes(2);
+  });
+
+  it('should refresh stale cached data when its turn comes', async () => {
+    client.setQueryData(['cached-stale', 1], 'old');
+    const fn1 = jest.fn(() => Promise.resolve('new'));
+    const { result } = renderHook(
+      () => useChainedQuery({ queryKey: ['cached-stale', 1], queryFn: fn1 }),
+      { wrapper },
+    );
+    expect(result.current.data).toBe('old');
+
+    await waitFor(() => expect(result.current.data).toBe('new'));
+  });
+
+  it('should make a query enabled later wait for the running one', async () => {
+    const fn1 = jest.fn().mockImplementation(resolveAfter(300));
+    const fn2 = jest.fn(() => Promise.resolve('second'));
+    const { rerender } = renderHook(
+      ({ enabled }) => {
+        useChainedQuery({ queryKey: ['late', 1], queryFn: fn1 });
+        useChainedQuery({ queryKey: ['late', 2], queryFn: fn2, enabled });
+      },
+      { wrapper, initialProps: { enabled: false } },
+    );
+    await waitFor(() => expect(fn1).toHaveBeenCalledTimes(1));
+
+    rerender({ enabled: true });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fn2).not.toHaveBeenCalled();
+    await waitFor(() => expect(fn2).toHaveBeenCalledTimes(1));
   });
 });

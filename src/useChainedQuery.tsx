@@ -1,8 +1,7 @@
 import {
   DefaultError,
-  hashKey,
+  Query,
   QueryKey,
-  QueryState,
   useQuery,
   useQueryClient,
   UseQueryOptions,
@@ -17,18 +16,6 @@ import React, {
 } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 
-const toQueueStatus = (
-  state: Pick<QueryState, 'status' | 'fetchStatus'> | undefined,
-) => {
-  if (!state) {
-    return 'none';
-  }
-  if (state.status === 'pending') {
-    return state.fetchStatus === 'idle' ? 'waiting' : 'fetching';
-  }
-  return state.status;
-};
-
 type QueryQueueItem = {
   queryHash: string;
   uniqueQueryId: string;
@@ -36,50 +23,39 @@ type QueryQueueItem = {
 };
 
 const ChainedQueryContext = createContext<{
-  queryQueue: QueryQueueItem[];
   push: (queryQueueItem: QueryQueueItem) => void;
   unqueueItem: (uniqueQueryId: string) => void;
 } | null>(null);
 
 export function ChainedQueryProvider({ children }: PropsWithChildren<{}>) {
   const [queryQueue, setQueryQueue] = useState<QueryQueueItem[]>([]);
-  const queryClient = useQueryClient();
 
   const push = (queryQueueItem: QueryQueueItem) => {
-    setQueryQueue((queries) => {
-      return [...queries, queryQueueItem];
-    });
+    setQueryQueue((queries) => [...queries, queryQueueItem]);
   };
 
+  // Returns the same array when the item is already gone, so a settled query does not
+  // re-render the provider on each later cache update.
   const unqueueItem = (uniqueIdentifier: string) => {
     setQueryQueue((queries) =>
-      queries.filter((query) => query.uniqueQueryId !== uniqueIdentifier),
+      queries.some((query) => query.uniqueQueryId === uniqueIdentifier)
+        ? queries.filter((query) => query.uniqueQueryId !== uniqueIdentifier)
+        : queries,
     );
   };
 
-  const firstQueryStatus =
-    queryQueue.length > 0
-      ? toQueueStatus(
-          queryClient.getQueryCache().get(queryQueue[0].queryHash)?.state,
-        )
-      : 'none';
-
+  // Items sharing the head's key, including those queued while it fetches, are enabled with it
+  // so TanStack Query runs one fetch for all of them. Enabled after that fetch settled, each
+  // would refetch the already-stale data.
+  const headGroup = queryQueue.filter(
+    (query) => query.queryHash === queryQueue[0].queryHash,
+  );
   useEffect(() => {
-    if (queryQueue.length > 0) {
-      if (firstQueryStatus === 'waiting') {
-        queryQueue[0].enableQuery();
-      } else if (
-        firstQueryStatus === 'success' ||
-        firstQueryStatus === 'error' ||
-        firstQueryStatus === 'none'
-      ) {
-        unqueueItem(queryQueue[0].uniqueQueryId);
-      }
-    }
-  }, [queryQueue.map((q) => q.uniqueQueryId).join(','), firstQueryStatus]);
+    headGroup.forEach((query) => query.enableQuery());
+  }, [headGroup.map((query) => query.uniqueQueryId).join(',')]);
 
   return (
-    <ChainedQueryContext.Provider value={{ queryQueue, unqueueItem, push }}>
+    <ChainedQueryContext.Provider value={{ unqueueItem, push }}>
       {children}
     </ChainedQueryContext.Provider>
   );
@@ -100,49 +76,60 @@ export function useChainedQuery<
   if (context === null) {
     throw new Error('Cannot use useChainedQuery outside ChainedQueryProvider');
   }
-  const [isQueryEnabled, setIsQueryEnabled] = useState(false);
-  const uniqueIdRef = useRef<string>(uuidv4());
-  const result = useQuery({
-    ...options,
-    enabled: options.enabled
-      ? isQueryEnabled && options.enabled
-      : isQueryEnabled,
-  });
   const queryClient = useQueryClient();
   const queryCache = queryClient.getQueryCache();
+  const { queryHash } = queryClient.defaultQueryOptions(options);
+  const callerEnabled = options.enabled ?? true;
 
-  const queryHash = (options.queryKeyHashFn ?? hashKey)(options.queryKey);
+  const [turnHash, setTurnHash] = useState<string | null>(null);
+  const hadTurn = turnHash === queryHash;
+  // Read by the queueing effect without being one of its dependencies: getting the turn must
+  // not re-run it, or its cleanup would drop the query from the queue while it fetches.
+  const hadTurnRef = useRef(hadTurn);
+  hadTurnRef.current = hadTurn;
+  const queueIdRef = useRef('');
 
-  // Subscribes to the cache because `notifyOnChangeProps` can skip this hook's re-render on settle.
-  // Removes by id, never as the queue head: the provider may already have dequeued this query.
-  useEffect(
-    () =>
-      queryCache.subscribe((event) => {
-        if (
-          event.type === 'updated' &&
-          event.query.queryHash === queryHash &&
-          (event.action.type === 'success' || event.action.type === 'error')
-        ) {
-          context.unqueueItem(uniqueIdRef.current);
-        }
-      }),
-    [queryHash],
-  );
+  const result = useQuery({
+    ...options,
+    enabled: callerEnabled && hadTurn,
+  });
 
   useEffect(() => {
-    const query = queryCache.get(queryHash);
-    if (query?.state.status === 'success' || query?.state.status === 'error') {
+    if (!callerEnabled || hadTurnRef.current) {
       return;
     }
+    const uniqueQueryId = uuidv4();
+    queueIdRef.current = uniqueQueryId;
     context.push({
       queryHash,
-      uniqueQueryId: uniqueIdRef.current,
-      enableQuery: () => setIsQueryEnabled(true),
+      uniqueQueryId,
+      enableQuery: () => setTurnHash(queryHash),
     });
-    return () => {
-      context.unqueueItem(uniqueIdRef.current);
+    return () => context.unqueueItem(uniqueQueryId);
+  }, [queryHash, callerEnabled]);
+
+  // Listens to the cache because `notifyOnChangeProps` can keep a settle from re-rendering this hook.
+  useEffect(() => {
+    if (!hadTurn || !callerEnabled) {
+      return;
+    }
+    const leaveQueueIfIdle = (query?: Query) => {
+      if (!query || query.state.fetchStatus === 'idle') {
+        context.unqueueItem(queueIdRef.current);
+      }
     };
-  }, []);
+    leaveQueueIfIdle(queryCache.get(queryHash));
+    return queryCache.subscribe((event) => {
+      if (event.query.queryHash !== queryHash) {
+        return;
+      }
+      if (event.type === 'removed') {
+        leaveQueueIfIdle();
+      } else if (event.type === 'updated') {
+        leaveQueueIfIdle(event.query);
+      }
+    });
+  }, [hadTurn, callerEnabled, queryHash]);
 
   return result;
 }
