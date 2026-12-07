@@ -1,9 +1,12 @@
 import {
+  DefaultError,
+  hashKey,
   QueryKey,
+  QueryState,
   useQuery,
   useQueryClient,
   UseQueryOptions,
-} from 'react-query';
+} from '@tanstack/react-query';
 import React, {
   createContext,
   PropsWithChildren,
@@ -14,8 +17,20 @@ import React, {
 } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 
+const toQueueStatus = (
+  state: Pick<QueryState, 'status' | 'fetchStatus'> | undefined,
+) => {
+  if (!state) {
+    return 'none';
+  }
+  if (state.status === 'pending') {
+    return state.fetchStatus === 'idle' ? 'waiting' : 'fetching';
+  }
+  return state.status;
+};
+
 type QueryQueueItem = {
-  queryKey: QueryKey;
+  queryHash: string;
   uniqueQueryId: string;
   enableQuery: () => void;
 };
@@ -24,7 +39,6 @@ const ChainedQueryContext = createContext<{
   queryQueue: QueryQueueItem[];
   push: (queryQueueItem: QueryQueueItem) => void;
   unqueueItem: (uniqueQueryId: string) => void;
-  shift: () => void;
 } | null>(null);
 
 export function ChainedQueryProvider({ children }: PropsWithChildren<{}>) {
@@ -37,46 +51,35 @@ export function ChainedQueryProvider({ children }: PropsWithChildren<{}>) {
     });
   };
 
-  const shift = () => {
-    setQueryQueue((queries) => {
-      const newQueue = [...queries];
-      newQueue.shift();
-      return [...newQueue];
-    });
-  };
-
   const unqueueItem = (uniqueIdentifier: string) => {
-    setQueryQueue((queries) => {
-      const newQueue = [...queries].filter(
-        (query) => query.uniqueQueryId !== uniqueIdentifier,
-      );
-      return [...newQueue];
-    });
+    setQueryQueue((queries) =>
+      queries.filter((query) => query.uniqueQueryId !== uniqueIdentifier),
+    );
   };
 
   const firstQueryStatus =
     queryQueue.length > 0
-      ? queryClient.getQueryState(queryQueue[0].queryKey)?.status
+      ? toQueueStatus(
+          queryClient.getQueryCache().get(queryQueue[0].queryHash)?.state,
+        )
       : 'none';
 
   useEffect(() => {
     if (queryQueue.length > 0) {
-      if (firstQueryStatus === 'idle') {
+      if (firstQueryStatus === 'waiting') {
         queryQueue[0].enableQuery();
       } else if (
         firstQueryStatus === 'success' ||
         firstQueryStatus === 'error' ||
         firstQueryStatus === 'none'
       ) {
-        shift();
+        unqueueItem(queryQueue[0].uniqueQueryId);
       }
     }
   }, [queryQueue.map((q) => q.uniqueQueryId).join(','), firstQueryStatus]);
 
   return (
-    <ChainedQueryContext.Provider
-      value={{ queryQueue, unqueueItem, push, shift }}
-    >
+    <ChainedQueryContext.Provider value={{ queryQueue, unqueueItem, push }}>
       {children}
     </ChainedQueryContext.Provider>
   );
@@ -84,16 +87,14 @@ export function ChainedQueryProvider({ children }: PropsWithChildren<{}>) {
 
 export function useChainedQuery<
   TQueryFnData = unknown,
-  TError = unknown,
+  TError = DefaultError,
   TData = TQueryFnData,
   TQueryKey extends QueryKey = QueryKey,
 >(
-  options: { queryKey: TQueryKey } & UseQueryOptions<
-    TQueryFnData,
-    TError,
-    TData,
-    TQueryKey
-  >,
+  options: Omit<
+    UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
+    'enabled'
+  > & { enabled?: boolean },
 ) {
   const context = useContext(ChainedQueryContext);
   if (context === null) {
@@ -103,10 +104,6 @@ export function useChainedQuery<
   const uniqueIdRef = useRef<string>(uuidv4());
   const result = useQuery({
     ...options,
-    onSettled: (data, err) => {
-      context.shift();
-      if (options.onSettled) options.onSettled(data, err);
-    },
     enabled: options.enabled
       ? isQueryEnabled && options.enabled
       : isQueryEnabled,
@@ -114,18 +111,35 @@ export function useChainedQuery<
   const queryClient = useQueryClient();
   const queryCache = queryClient.getQueryCache();
 
+  const queryHash = (options.queryKeyHashFn ?? hashKey)(options.queryKey);
+
+  // Subscribes to the cache because `notifyOnChangeProps` can skip this hook's re-render on settle.
+  // Removes by id, never as the queue head: the provider may already have dequeued this query.
+  useEffect(
+    () =>
+      queryCache.subscribe((event) => {
+        if (
+          event.type === 'updated' &&
+          event.query.queryHash === queryHash &&
+          (event.action.type === 'success' || event.action.type === 'error')
+        ) {
+          context.unqueueItem(uniqueIdRef.current);
+        }
+      }),
+    [queryHash],
+  );
+
   useEffect(() => {
-    const query = queryCache.find(options.queryKey);
+    const query = queryCache.get(queryHash);
     if (query?.state.status === 'success' || query?.state.status === 'error') {
       return;
     }
     context.push({
-      queryKey: options.queryKey,
+      queryHash,
       uniqueQueryId: uniqueIdRef.current,
       enableQuery: () => setIsQueryEnabled(true),
     });
     return () => {
-      ///on unmount
       context.unqueueItem(uniqueIdRef.current);
     };
   }, []);

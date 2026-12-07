@@ -4,7 +4,7 @@
 
 ### useChainedQuery
 
-`useChainedQuery` hook consit of a wrapper on top of react-query `useQuery`. This `useChainedQuery` hook allow chaining queries instead of runnning them concurently, it aims to solve problems that may occurs when hitting a slow backend with too many requests.
+`useChainedQuery` hook consit of a wrapper on top of TanStack Query's `useQuery`. This `useChainedQuery` hook allow chaining queries instead of runnning them concurently, it aims to solve problems that may occurs when hitting a slow backend with too many requests.
 
 By managing a queue and executing the request one after another, it could give the capability for an application to display the information sequentially.
 
@@ -12,18 +12,26 @@ By managing a queue and executing the request one after another, it could give t
 
 `useChainedMutations` hook chains mutations sequentially with retry support. It supports both static (pre-created) and dynamic (hook-based) mutations. Each step receives results from previous mutations to compute its variables.
 
+### useMultiMutation
+
+`useMultiMutation` collects the mutations of a list of items, each one registered under its own key, and tells when all of them are ready.
+
 ## Install
 
 ```bash
-npm install @scality/react-chained-query
+npm install @scality/react-chained-query @tanstack/react-query
 ```
+
+Version 3 requires TanStack Query v5 (`@tanstack/react-query`). Applications still on react-query 3 stay on version 2.
+
+Moving to version 3 brings TanStack Query v5's own changes to `useChainedQuery`: it returns v5 results (`status: 'pending'` instead of `'idle'` / `'loading'`), it no longer accepts the query callbacks `onSuccess`, `onError` and `onSettled`, and `enabled` takes a boolean only. Applications on the 1.x `useChainedMutations` API (`computeVariablesForNext`) move to the `variables` API described below.
 
 ## Quickstart
 
 ### useChainedQuery
 
 ```tsx
-import { QueryClient, QueryClientProvider } from 'react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ChainedQueryProvider, useChainedQuery } from '@scality/react-chained-query';
 
 const queryClient = new QueryClient();
@@ -72,7 +80,7 @@ export default function App() {
 #### Basic Usage (Static Mutations)
 
 ```tsx
-import { useMutation } from 'react-query';
+import { useMutation } from '@tanstack/react-query';
 import { useChainedMutations } from '@scality/react-chained-query';
 
 const useUpdatePost = () => {
