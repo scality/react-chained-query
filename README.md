@@ -12,10 +12,6 @@ By managing a queue and executing the request one after another, it could give t
 
 `useChainedMutations` hook chains mutations sequentially with retry support. It supports both static (pre-created) and dynamic (hook-based) mutations. Each step receives results from previous mutations to compute its variables.
 
-### useMultiMutation
-
-`useMultiMutation` collects the mutations of a list of items, each one registered under its own key, and tells when all of them are ready.
-
 ## Install
 
 ```bash
